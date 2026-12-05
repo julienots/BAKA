@@ -129,9 +129,37 @@ export class World {
     return false;
   }
   // ---------- déplacement d'une boîte (joueur, caisses, ennemis) ----------
+  // Déplacement par sous-pas : aucune boîte ne parcourt plus de MAXS par sous-pas, donc impossible de traverser
+  // un mur fin à grande vitesse (chute, élan, poussée) ; les contacts de tous les sous-pas sont cumulés.
   moveBody(b, dt, who = 'player', ignore = null) {
+    const sp = Math.max(Math.abs(b.vel.x), Math.abs(b.vel.y), Math.abs(b.vel.z)) * dt;
+    const n = Math.min(8, Math.max(1, Math.ceil(sp / .1)));
+    if (b.depen) this.depenetrate(b, who, ignore || b.selfCol);
+    if (n === 1) return this.moveOnce(b, dt, who, ignore);
+    const res = { hitX: null, hitZ: null, hitY: null, stepped: false, stepY: 0 }, h = dt / n;
+    for (let i = 0; i < n; i++) {
+      const r = this.moveOnce(b, h, who, ignore);
+      res.hitX = res.hitX || r.hitX; res.hitZ = res.hitZ || r.hitZ; res.hitY = res.hitY || r.hitY; res.stepped = res.stepped || r.stepped; res.stepY += r.stepY;
+    }
+    return res;
+  }
+  // dégage une boîte coincée dans un solide (plateforme, caisse ou porte qui bouge sur elle) par le chemin le plus court
+  depenetrate(b, who, ignore) {
+    const p = b.pos, e = .001;
+    for (let k = 0; k < 3; k++) {
+      const c = this.overlapAny(p.x - b.hw, p.y, p.z - b.hd, p.x + b.hw, p.y + b.h, p.z + b.hd, who, ignore);
+      if (!c) return;
+      const dxp = c.max.x - (p.x - b.hw), dxn = (p.x + b.hw) - c.min.x, dzp = c.max.z - (p.z - b.hd), dzn = (p.z + b.hd) - c.min.z, dyp = c.max.y - p.y;
+      const px = Math.min(dxp, dxn), pz = Math.min(dzp, dzn);
+      if (Math.min(px, pz, dyp) > .45) return; // trop enfoncé : on laisse le jeu gérer (écrasement)
+      if (dyp <= px && dyp <= pz) { p.y = c.max.y + e; if (b.vel.y < 0) b.vel.y = 0; }
+      else if (px <= pz) { p.x += dxp < dxn ? dxp + e : -(dxn + e); if (b.vel.x * (dxp < dxn ? -1 : 1) > 0) b.vel.x = 0; }
+      else { p.z += dzp < dzn ? dzp + e : -(dzn + e); if (b.vel.z * (dzp < dzn ? -1 : 1) > 0) b.vel.z = 0; }
+    }
+  }
+  moveOnce(b, dt, who = 'player', ignore = null) {
     // b : {pos, vel, hw, hd, h, grounded}
-    const res = { hitX: null, hitZ: null, hitY: null, stepped: false };
+    const res = { hitX: null, hitZ: null, hitY: null, stepped: false, stepY: 0 };
     const box = (px, py, pz) => [px - b.hw, py, pz - b.hd, px + b.hw, py + b.h, pz + b.hd];
     const p = b.pos;
     // axe X
@@ -141,7 +169,7 @@ export class World {
       if (c) {
         // marche automatique sur les petits rebords
         const step = c.max.y - p.y;
-        if (b.grounded && step > 0 && step <= (b.stepH ?? .32) && !this.overlapAny(...box(nx, c.max.y + .001, p.z), who, ignore || b.selfCol)) { p.x = nx; p.y = c.max.y + .001; res.stepped = true; }
+        if (b.grounded && step > 0 && step <= (b.stepH ?? .32) && !this.overlapAny(...box(nx, c.max.y + .001, p.z), who, ignore || b.selfCol)) { res.stepY += c.max.y + .001 - p.y; p.x = nx; p.y = c.max.y + .001; res.stepped = true; }
         else { p.x = b.vel.x > 0 ? c.min.x - b.hw - .0005 : c.max.x + b.hw + .0005; res.hitX = c; b.vel.x = 0; }
       } else p.x = nx;
     }
@@ -151,7 +179,7 @@ export class World {
       const c = this.overlapAny(...box(p.x, p.y, nz), who, ignore || b.selfCol);
       if (c) {
         const step = c.max.y - p.y;
-        if (b.grounded && step > 0 && step <= (b.stepH ?? .32) && !this.overlapAny(...box(p.x, c.max.y + .001, nz), who, ignore || b.selfCol)) { p.z = nz; p.y = c.max.y + .001; res.stepped = true; }
+        if (b.grounded && step > 0 && step <= (b.stepH ?? .32) && !this.overlapAny(...box(p.x, c.max.y + .001, nz), who, ignore || b.selfCol)) { res.stepY += c.max.y + .001 - p.y; p.z = nz; p.y = c.max.y + .001; res.stepped = true; }
         else { p.z = b.vel.z > 0 ? c.min.z - b.hd - .0005 : c.max.z + b.hd + .0005; res.hitZ = c; b.vel.z = 0; }
       } else p.z = nz;
     }
@@ -161,7 +189,16 @@ export class World {
     b.grounded = false;
     if (c) {
       if (b.vel.y <= 0) { p.y = c.max.y + .0005; b.grounded = true; b.groundCol = c; }
-      else { p.y = c.min.y - b.h - .0005; }
+      else {
+        // coin de plafond : si seul le bord du crâne touche, on décale Mio de côté au lieu de stopper net le saut
+        let slid = false;
+        if (b.cornerFix) for (const dx of [.03, .06, .09, .12, .15]) for (const sg of [1, -1]) {
+          if (!this.overlapAny(...box(p.x + dx * sg, ny, p.z), who, ignore || b.selfCol)) { p.x += dx * sg; p.y = ny; slid = true; break; }
+          if (slid) break;
+        }
+        if (slid) { res.hitY = null; b.wasGrounded = false; return res; }
+        p.y = c.min.y - b.h - .0005;
+      }
       res.hitY = c; b.vel.y = 0;
     } else {
       p.y = ny;

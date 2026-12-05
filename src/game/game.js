@@ -325,7 +325,7 @@ export class Game {
     const p = this.player;
     if (this.animInRender && p && p.animA && this.world) {
       const al = window.__freeze ? 1 : Math.min(1, this.acc / STEP);
-      const m = p.model; m.root.position.copy(p.prevPos || p.pos).lerp(p.pos, al);
+      const m = p.model; m.root.position.copy(p.prevPos || p.pos).lerp(p.pos, al); m.root.position.y -= p.stepVis || 0;
       let dy = p.yaw - (p.prevYaw ?? p.yaw); while (dy > Math.PI) dy -= Math.PI * 2; while (dy < -Math.PI) dy += Math.PI * 2;
       m.yawGroup.rotation.y = (p.prevYaw ?? p.yaw) + dy * al;
       if (dt > 0) m.animate(Math.min(dt, 1 / 20), p.animA, p.animWind);

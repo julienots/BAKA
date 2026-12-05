@@ -7,6 +7,9 @@ import { clamp, damp, angleLerp, smooth as smoothT } from '../core/util.js';
 export const TUNING = {
   walk: 1.3, run: 3.3, depthFactor: .85, accel: 16, airAccel: 7, gravity: 22, jumpV: 6.3, coyote: .12, jumpBuffer: .14,
   climbMin: .3, climbMax: 1.65, climbTime: .72, pushSpeed: .95, crouchH: .72, killY: -8,
+  // ressenti : démarrage progressif, freinage net, demi-tour vif, chute plus lourde que la montée, suspension à l'apogée
+  decel: 24, turn: 34, inputRise: 13, inputFall: 20, stickDead: .12, stickCurve: 1.2,
+  fallMul: 1.32, apexMul: .68, apexBand: 1.1, maxFall: 17, airDecel: 4.5, stepSmooth: 13,
 };
 
 export class Player {
@@ -19,12 +22,12 @@ export class Player {
     this.state = 'normal'; this.anim = 'idle'; this.coyote = 0; this.jumpBuf = 0; this.landT = 0; this.fallFrom = 0;
     this.climb = null; this.lock = 0; this.lockAnim = null; this.crouch = false; this.hidden = false; this.fear = 0;
     this.carrying = null; this.surface = 'dirt'; this.stepPhase = 0; this.invuln = 0; this.dashing = 0; this.control = true;
-    this.cine = null; this.speed01 = 0; this.ghost = false; this.airT = 0; this.exert = 0; this.hang = null; this.ladder = null; this.jumpCut = false;
+    this.cine = null; this.speed01 = 0; this.sx = 0; this.sz = 0; this.stepVis = 0; this.depen = true; this.cornerFix = true; this.ghost = false; this.airT = 0; this.exert = 0; this.hang = null; this.ladder = null; this.jumpCut = false;
   }
   addTo(scene) { this.model.addTo(scene); }
   place(x, y, z, facing = 1) {
     this.pos.set(x, y, z); this.vel.set(0, 0, 0); this.facing = facing; this.yaw = facing > 0 ? 0 : Math.PI; this.state = 'normal';
-    this.climb = null; this.hang = null; this.ladder = null; this.lock = 0; this.crouch = false; this.dashing = 0; this.invuln = .5; this.grounded = false; this.wasGrounded = false;
+    this.climb = null; this.hang = null; this.ladder = null; this.lock = 0; this.crouch = false; this.dashing = 0; this.invuln = .5; this.grounded = false; this.wasGrounded = false; this.sx = 0; this.sz = 0; this.stepVis = 0;
     this.model.root.position.copy(this.pos); this.model.yawGroup.rotation.y = this.yaw; this.model.resetCloth(); this.fallFrom = y;
     if (this.prevPos) { this.prevPos.copy(this.pos); this.prevYaw = this.yaw; }
   }
@@ -41,8 +44,18 @@ export class Player {
     this.prevPos.copy(this.pos); this.prevYaw = this.yaw;
     this.invuln = Math.max(0, this.invuln - dt);
     this.landT = Math.max(0, this.landT - dt * 4);
+    this.stepVis = damp(this.stepVis, 0, T.stepSmooth, dt); if (this.stepVis < .002) this.stepVis = 0;
     let mx = this.control ? input.mx : 0, mz = this.control ? input.mz : 0, run = this.control && input.run;
-    if (this.cine) { mx = this.cine.mx || 0; mz = this.cine.mz || 0; run = !!this.cine.run; }
+    if (this.cine) { mx = this.cine.mx || 0; mz = this.cine.mz || 0; run = !!this.cine.run; this.sx = mx; this.sz = mz; }
+    else {
+      // zone morte + courbe de réponse (précision à faible inclinaison), puis montée/descente progressive de l'entrée :
+      // le clavier (tout ou rien) et le joystick donnent le même ressenti souple
+      const m0 = Math.hypot(mx, mz);
+      if (m0 > 0) { const m1 = m0 < T.stickDead ? 0 : Math.pow((m0 - T.stickDead) / (1 - T.stickDead), T.stickCurve); mx *= m1 / m0; mz *= m1 / m0; }
+      const k = (Math.hypot(mx, mz) > Math.hypot(this.sx, this.sz) ? T.inputRise : T.inputFall);
+      this.sx = damp(this.sx, mx, k, dt); this.sz = damp(this.sz, mz, k, dt);
+      if (Math.abs(mx) < .01 && Math.abs(this.sx) < .02) this.sx = 0; if (Math.abs(mz) < .01 && Math.abs(this.sz) < .02) this.sz = 0;
+    }
     const a = { state: 'idle', speed: 0, vx: this.vel.x, vz: this.vel.z, vy: this.vel.y, fear: this.fear, landT: this.landT, groundY: this.pos.y, vxLocal: 0, climbT: 0 };
 
     if (this.state === 'dead') {
@@ -89,12 +102,26 @@ export class Player {
     const casting = pw && pw.casting;
     let maxS = (run ? T.run : T.walk) * (this.carrying ? .75 : 1) * (this.crouch ? .55 : 1) * (casting ? .35 : 1);
     const mag = Math.min(1, Math.hypot(mx, mz));
-    let tx = mx * maxS, tz = mz * maxS * T.depthFactor;
+    let tx = this.sx * maxS, tz = this.sz * maxS * T.depthFactor;
     if (this.dashing > 0) { this.dashing -= dt; tx = this.dashV.x; tz = this.dashV.z; }
-    const acc = this.grounded ? T.accel : T.airAccel;
-    this.vel.x = damp(this.vel.x, tx, acc * (this.dashing > 0 ? 4 : 1), dt);
-    this.vel.z = damp(this.vel.z, tz, acc * (this.dashing > 0 ? 4 : 1), dt);
-    if (this.dashing > 0) this.vel.y = Math.max(this.vel.y, 0); else this.vel.y -= T.gravity * dt;
+    // démarrage doux, freinage plus net, demi-tour vif ; en l'air on garde l'élan mais on peut le corriger
+    const rate = (v, t) => {
+      const dash = this.dashing > 0 ? 4 : 1;
+      if (!this.grounded) return (Math.abs(t) < .05 ? T.airDecel : T.airAccel) * dash;
+      if (Math.abs(t) < .05 || Math.abs(t) < Math.abs(v) - .05) return (Math.abs(t) < .05 ? T.decel : T.accel * 1.4) * dash;
+      if (v * t < -.05) return T.turn * dash;
+      return T.accel * dash;
+    };
+    this.vel.x = damp(this.vel.x, tx, rate(this.vel.x, tx), dt);
+    this.vel.z = damp(this.vel.z, tz, rate(this.vel.z, tz), dt);
+    if (this.dashing > 0) this.vel.y = Math.max(this.vel.y, 0);
+    else {
+      // chute plus lourde que la montée, suspension brève à l'apogée du saut si on garde le bouton enfoncé
+      let g = T.gravity;
+      if (this.vel.y < 0) g *= T.fallMul;
+      else if (Math.abs(this.vel.y) < T.apexBand && this.control && input.held('jump') && !this.grounded) g *= T.apexMul;
+      this.vel.y = Math.max(-T.maxFall, this.vel.y - g * dt);
+    }
 
     // saut (tampon + temps de grâce)
     this.coyote = this.grounded ? T.coyote : this.coyote - dt;
@@ -124,6 +151,7 @@ export class Player {
     // ---------- déplacement + collisions
     const before = this.pos.clone(), wasG = this.grounded;
     const res = w.moveBody(this, dt, 'player');
+    if (res.stepY > 0) this.stepVis = Math.min(.4, this.stepVis + res.stepY);
     // traversée des grillages pendant le Pas d'ombre
     // poussée de caisses
     let pushing = false;
@@ -266,7 +294,7 @@ export class Player {
     a.look = look;
     this.animA = a; this.animWind = w.windX;
     if (!this.game.animInRender) {
-      this.model.root.position.copy(this.pos); this.model.yawGroup.rotation.y = this.yaw;
+      this.model.root.position.copy(this.pos); this.model.root.position.y -= this.stepVis; this.model.yawGroup.rotation.y = this.yaw;
       this.model.animate(dt, a, w.windX);
     }
   }
