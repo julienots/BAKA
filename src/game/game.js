@@ -33,6 +33,9 @@ export class Game {
     this.root = root;
     const touch = matchMedia('(pointer: coarse)').matches;
     this.settings = load(SET_KEY, { quality: touch ? 'medium' : 'high', master: .9, music: .75, sfx: .9, vibration: true, ctrl: 1, bright: 1.15, film: true });
+    // paliers du régulateur de performance : définition + effets coupés (voir adaptResolution)
+    this.LEVELS = [{ s: 1, shed: 0 }, { s: .85, shed: 0 }, { s: .75, shed: 1 }, { s: .75, shed: 2 }, { s: .62, shed: 2 }, { s: .55, shed: 3 }];
+    this.dynIdx = touch ? 2 : 0; this.dynScale = this.LEVELS[this.dynIdx].s; this.dynShed = this.LEVELS[this.dynIdx].shed; this.upWait = 15; this.sinceUp = 99;
     this.save = load(SAVE_KEY, { started: false, chapter: 0, cp: 0, maxChapter: 0, memories: [], powers: [false, false, false, false] });
     this.renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance', stencil: false });
     this.renderer.outputColorSpace = THREE.LinearSRGBColorSpace; this.renderer.toneMapping = THREE.NoToneMapping;
@@ -79,6 +82,7 @@ export class Game {
     this.camera.aspect = w / h; this.camera.updateProjectionMatrix();
     if (this.post.quality !== this.settings.quality || !this.post.rtMain) this.post.setQuality(this.settings.quality, w, h, pr);
     else this.post.setSize(w, h, pr);
+    this.post.shed(this.dynShed || 0);
     if (this.fx) this.fx.setScale(h * pr);
     const shadow = this.settings.quality === 'low' ? 1024 : this.settings.quality === 'medium' ? 1536 : 2048;
     if (this.sun && this.sun.shadow.mapSize.x !== shadow) { this.sun.shadow.mapSize.set(shadow, shadow); if (this.sun.shadow.map) { this.sun.shadow.map.dispose(); this.sun.shadow.map = null; } }
@@ -247,21 +251,32 @@ export class Game {
     if (window.__freeze) { this.last = now; this.render(0); return; }
     let dt = Math.min(.1, (now - this.last) / 1000); this.last = now;
     this.acc += dt; let steps = 0;
-    while (this.acc >= STEP && steps < 5) { this.step(STEP); this.acc -= STEP; steps++; }
-    if (steps >= 5) this.acc = 0;
+    while (this.acc >= STEP && steps < 3) { this.step(STEP); this.acc -= STEP; steps++; }
+    if (steps >= 3) this.acc = 0; // trop en retard : on ralentit un peu le jeu plutôt que d'enchaîner des rattrapages qui aggravent le retard
     // la résolution s'ajuste AVANT de dessiner : redimensionner le canvas le vide, et le faire après le rendu affichait une image noire
     this.adaptResolution(dt);
     this.render(dt);
   }
-  // résolution dynamique : vise 60 i/s ; baisse la définition si une image dépasse ~18 ms, la remonte quand ça va mieux
+  // régulateur de performance : vise 60 i/s sans à-coups.
+  //  • baisse d'UN palier (définition ou effet coupé) si la moyenne passe sous ~50 i/s pendant 1,5 s ;
+  //  • remonte d'un palier seulement après une longue période confortable, et attend deux fois plus longtemps si la remontée a échoué ;
+  //  • jamais de changement en rafale : redimensionner les cibles de rendu coûte une saccade.
   adaptResolution(dt) {
-    if (this.settings.dynRes === false || this.state !== 'play') return;
-    this.ft = this.ft === undefined ? dt : this.ft * .95 + dt * .05;
-    this.dynT = (this.dynT || 0) + dt;
-    if (this.dynT < 2) return;
-    const s = this.dynScale || 1;
-    if (this.ft > 1 / 54 && s > .55) { this.dynScale = Math.max(.55, s - .12); this.dynT = 0; this.resize(); }
-    else if (this.ft < 1 / 64 && s < 1 && this.dynT > 5) { this.dynScale = Math.min(1, s + .08); this.dynT = 0; this.resize(); }
+    if (this.settings.dynRes === false || this.state !== 'play') { this.dynT = 0; return; }
+    this.ft = this.ft === undefined ? dt : this.ft * .96 + Math.min(dt, .1) * .04;
+    this.dynT = (this.dynT || 0) + dt; this.sinceUp = (this.sinceUp ?? 99) + dt;
+    if (this.dynT < 3) return; // laisse retomber la saccade du changement précédent / du chargement
+    const top = this.LEVELS.length - 1, floor = this.input.isTouch ? 1 : 0;
+    this.dynSlow = this.ft > 1 / 50 ? (this.dynSlow || 0) + dt : 0;
+    this.dynFast = this.ft < 1 / 57 ? (this.dynFast || 0) + dt : 0;
+    let to = this.dynIdx;
+    if (this.dynSlow > 1.5 && this.dynIdx < top) { to = this.dynIdx + 1; if (this.sinceUp < 12) this.upWait = Math.min(120, this.upWait * 2); } // la remontée précédente a échoué
+    else if (this.dynFast > this.upWait && this.dynIdx > floor) { to = this.dynIdx - 1; this.sinceUp = 0; }
+    if (to === this.dynIdx) return;
+    const prev = this.LEVELS[this.dynIdx], L = this.LEVELS[to];
+    this.dynIdx = to; this.dynScale = L.s; this.dynShed = L.shed;
+    this.dynT = 0; this.dynSlow = 0; this.dynFast = 0; this.ft = 1 / 60;
+    if (L.s !== prev.s) this.resize(); else this.post.shed(L.shed);
   }
   step(dt) {
     this.input.update();
@@ -342,6 +357,9 @@ export class Game {
     const shocks = pp.shocks.map(s => { const v = new THREE.Vector3(s.wx, s.wy, s.wz).project(this.camera); return { x: v.x * .5 + .5, y: v.y * .5 + .5, r: s.t / s.dur * .45, s: (1 - s.t / s.dur) * s.s }; });
     const keep = pp.shocks; pp.shocks = shocks;
     if (pp.windFx) { pp.windFx.t += dt; const v = new THREE.Vector3(pp.windFx.wx, pp.windFx.wy, pp.windFx.wz).project(this.camera); pp.wind.set(v.x * .5 + .5, v.y * .5 + .5, pp.windFx.dir, Math.max(0, 1 - pp.windFx.t / .7)); if (pp.windFx.t > .7) pp.windFx = null; } else pp.wind.w = 0;
+    // ombres : quand l'appareil peine, recalculées une image sur deux (décor statique ; seuls Mio et les objets bougent)
+    const sm = this.renderer.shadowMap;
+    if (this.dynIdx >= 2) { sm.autoUpdate = false; sm.needsUpdate = ((this.frameN = (this.frameN || 0) + 1) & 1) === 0; } else sm.autoUpdate = true;
     this.post.render(this.scene, this.camera);
     pp.shocks = keep;
   }

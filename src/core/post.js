@@ -50,6 +50,7 @@ export class Post {
     const taps = q === 'high' ? 32 : q === 'medium' ? 12 : 0;
     const raySteps = q === 'high' ? 48 : q === 'medium' ? 24 : 0;
     this.taps = taps; this.raySteps = raySteps;
+    this.base = { streak: this.streakOn, ao: this.aoOn, taps, rays: raySteps }; this.shedLevel = 0;
     this.dofMat = new THREE.ShaderMaterial({
       defines: { TAPS: Math.max(taps, 1) },
       uniforms: { tColor: { value: this.rtMain.texture }, tDepth: { value: this.rtMain.depthTexture }, uRes: { value: new THREE.Vector2(W, H) }, uFocus: { value: 10 }, uAp: { value: 18 }, uNear: { value: .3 }, uFar: { value: 400 }, uScale: { value: H / 900 } },
@@ -175,6 +176,13 @@ export class Post {
   dispose() {
     for (const k of ['rtMain', 'rtDof', 'rtA', 'rtB', 'rtRay', 'rtC', 'rtD', 'rtAO', 'rtS', 'rtS2']) if (this[k]) this[k].dispose();
     for (const k of ['dofMat', 'copyMat', 'brightMat', 'blurMat', 'rayMat', 'finalMat', 'aoMat', 'streakMat']) if (this[k]) this[k].dispose();
+  }
+  // délestage à chaud (sans recréer la moindre texture) : 0 = tout, 1 = sans traînées, 2 = sans occlusion ambiante, 3 = sans profondeur de champ ni rayons
+  shed(level) {
+    if (!this.base || !this.finalMat) return;
+    this.shedLevel = level; const b = this.base, u = this.finalMat.uniforms;
+    this.streakOn = b.streak && level < 1; this.aoOn = b.ao && level < 2; this.taps = level < 3 ? b.taps : 0; this.raySteps = level < 3 ? b.rays : 0;
+    u.uStreak.value = this.streakOn ? 1 : 0; u.uAO.value = this.aoOn ? 1 : 0; u.uRays.value = this.raySteps > 0 ? 1 : 0;
   }
   pass(mat, target) { this.quad.material = mat; this.r.setRenderTarget(target); this.r.render(this.fsScene, this.fsCam); }
   render(scene, camera) {

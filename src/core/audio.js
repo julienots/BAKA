@@ -15,11 +15,20 @@ const PROG = [[45, [57, 60, 64]], [41, [57, 60, 65]], [48, [55, 60, 64]], [38, [
 const OST = [45, 45, 48, 45, 43, 45, 40, 41]; // ostinato de poursuite
 
 export class AudioEngine {
-  constructor() { this.ctx = null; this.vol = { master: .9, music: .7, sfx: .9 }; this.state = 'silence'; this.intensity = 0; this.chase = 0; this.chapter = 0; this.listenerX = 0; }
+  // Mode allégé (téléphones, petites machines) : moins d'oscillateurs par note, réverbération plus courte, contexte audio à 32 kHz.
+  // Le fil audio d'un téléphone saturait (grésillements, coupures) avec des dizaines d'oscillateurs créés d'un coup.
+  static detectLite() {
+    try {
+      const touch = matchMedia('(pointer: coarse)').matches || /Android|iPhone|iPad/i.test(navigator.userAgent);
+      return touch || (navigator.hardwareConcurrency || 8) <= 4 || (navigator.deviceMemory || 8) <= 4;
+    } catch (e) { return true; }
+  }
+  constructor() { this.lite = AudioEngine.detectLite(); this.queue = []; this.live = []; this.ctx = null; this.vol = { master: .9, music: .7, sfx: .9 }; this.state = 'silence'; this.intensity = 0; this.chase = 0; this.chapter = 0; this.listenerX = 0; }
   init() {
     if (this.ctx) { this.wake(); return; }
     const AC = window.AudioContext || window.webkitAudioContext; if (!AC) return;
-    let c; try { c = this.ctx = new AC({ latencyHint: 'playback' }); } catch (e) { try { c = this.ctx = new AC(); } catch (e2) { return; } }
+    let c; try { c = this.ctx = new AC(this.lite ? { latencyHint: 'playback', sampleRate: 32000 } : { latencyHint: 'playback' }); } catch (e) { try { c = this.ctx = new AC({ latencyHint: 'playback' }); } catch (e2) { try { c = this.ctx = new AC(); } catch (e3) { return; } } }
+    this.queue.length = 0; this.live.length = 0;
     this.wd = { last: c.currentTime, wall: performance.now(), stall: 0, check: 0, bad: 0 }; this.budget = 40; this.impBudget = 8; this.quietUntil = c.currentTime + 1.5; this.voices = 0;
     this.master = c.createGain(); this.master.gain.value = this.vol.master;
     const comp = c.createDynamicsCompressor(); comp.threshold.value = -16; comp.knee.value = 10; comp.ratio.value = 3.5; comp.attack.value = .005; comp.release.value = .25;
@@ -34,8 +43,8 @@ export class AudioEngine {
     this.sfx = c.createGain(); this.sfx.gain.value = this.vol.sfx; this.sfx.connect(comp);
     this.amb = c.createGain(); this.amb.gain.value = .55; this.amb.connect(comp);
     // grande réverbération (salle immense) + petite (pièce) — impulsions générées, filtrées
-    this.verb = c.createConvolver(); this.verb.buffer = this.impulse(4.5, 2.2, 3500); const vg = c.createGain(); vg.gain.value = .6; this.verb.connect(vg); vg.connect(comp);
-    this.room = c.createConvolver(); this.room.buffer = this.impulse(1.2, 3, 6000); const rg = c.createGain(); rg.gain.value = .35; this.room.connect(rg); rg.connect(comp);
+    this.verb = c.createConvolver(); this.verb.buffer = this.lite ? this.impulse(1.9, 2.4, 3000) : this.impulse(3.2, 2.2, 3500); const vg = c.createGain(); vg.gain.value = .6; this.verb.connect(vg); vg.connect(comp);
+    this.room = c.createConvolver(); this.room.buffer = this.lite ? this.impulse(.6, 3, 5000) : this.impulse(1.0, 3, 6000); const rg = c.createGain(); rg.gain.value = .35; this.room.connect(rg); rg.connect(comp);
     // écho stéréo discret pour la musique
     const dl = c.createDelay(1), fb = c.createGain(), dlf = c.createBiquadFilter(); dl.delayTime.value = .43; fb.gain.value = .28; dlf.type = 'lowpass'; dlf.frequency.value = 2200;
     dl.connect(dlf); dlf.connect(fb); fb.connect(dl); const dw = c.createGain(); dw.gain.value = .22; dlf.connect(dw); dw.connect(this.verb);
@@ -53,6 +62,13 @@ export class AudioEngine {
     for (let ch = 0; ch < 2; ch++) { const d = b.getChannelData(ch); let y = 0; const a = Math.exp(-2 * Math.PI * lp / c.sampleRate);
       for (let i = 0; i < len; i++) { const x = (Math.random() * 2 - 1) * Math.pow(1 - i / len, decay) * (i < c.sampleRate * .01 ? i / (c.sampleRate * .01) : 1); y = y * a + x * (1 - a); d[i] = y * 2.2; } }
     return b;
+  }
+  // plafond de voix musicales : renvoie false (la note facultative est sautée) si trop d'oscillateurs sont déjà actifs
+  claim(n, until, essential = false) {
+    const t = this.now(), L = this.live; let k = 0;
+    for (let i = L.length - 1; i >= 0; i--) { if (L[i][0] < t) L.splice(i, 1); else k += L[i][1]; }
+    if (!essential && k + n > (this.lite ? 26 : 56)) return false;
+    L.push([until, n]); return true;
   }
   setVolumes(v) { Object.assign(this.vol, v); if (!this.ctx) return; this.master.gain.value = this.vol.master; this.music.gain.value = this.vol.music * 1.7; this.sfx.gain.value = this.vol.sfx; }
   now() { return this.ctx ? this.ctx.currentTime : 0; }
@@ -133,21 +149,23 @@ export class AudioEngine {
   }
   // cordes : ensemble désaccordé + octave grave, filtre qui « respire »
   strings(midi, t, dur, vol = .02, bright = 1) {
+    const dets = this.lite ? [-6, 6] : [-9, -3, 4, 10]; if (!this.claim(dets.length + 1, t + dur + .1, vol >= .04)) return;
     const c = this.ctx, f = NOTE(midi), g = c.createGain(), fl = c.createBiquadFilter(); fl.type = 'lowpass'; fl.Q.value = .8;
     fl.frequency.setValueAtTime(400, t); fl.frequency.linearRampToValueAtTime(1300 * bright, t + dur * .45); fl.frequency.linearRampToValueAtTime(500, t + dur);
     fl.connect(g); g.connect(this.music); const vg = c.createGain(); vg.gain.value = .8; g.connect(vg); vg.connect(this.verb);
     g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + dur * .35); g.gain.setValueAtTime(vol, t + dur * .6); g.gain.linearRampToValueAtTime(0.0001, t + dur);
     const vib = c.createOscillator(), vgn = c.createGain(); vib.frequency.value = 4.8 + Math.random(); vgn.gain.value = 5; vib.connect(vgn); vib.start(t); vib.stop(t + dur + .1);
-    for (const det of [-9, -3, 4, 10]) { const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.detune.value = det; vgn.connect(o.detune); o.connect(fl); o.start(t); o.stop(t + dur + .1); }
+    for (const det of dets) { const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.detune.value = det; vgn.connect(o.detune); o.connect(fl); o.start(t); o.stop(t + dur + .1); }
   }
   choir(midi, t, dur, vol = .02, vowel = 'a') {
+    const dets = this.lite ? [-8, 8] : [-12, 0, 11]; if (!this.claim(dets.length + 1, t + dur + .1)) return;
     const c = this.ctx, f = NOTE(midi), src = c.createGain(), g = c.createGain();
     const F = vowel === 'o' ? [[450, 1], [800, .4], [2830, .1]] : vowel === 'u' ? [[325, 1], [700, .3], [2530, .08]] : [[750, 1], [1180, .55], [2650, .15]];
     for (const [ff, gg] of F) { const bp = c.createBiquadFilter(); bp.type = 'bandpass'; bp.frequency.value = ff; bp.Q.value = 7; const fg = c.createGain(); fg.gain.value = gg; src.connect(bp); bp.connect(fg); fg.connect(g); }
     g.connect(this.verb); const dg = c.createGain(); dg.gain.value = .5; g.connect(dg); dg.connect(this.music);
     g.gain.setValueAtTime(0.0001, t); g.gain.linearRampToValueAtTime(vol, t + dur * .4); g.gain.linearRampToValueAtTime(0.0001, t + dur);
     const vib = c.createOscillator(), vgn = c.createGain(); vib.frequency.value = 5.3; vgn.gain.value = 9; vib.connect(vgn); vib.start(t); vib.stop(t + dur + .1);
-    for (const det of [-12, 0, 11]) { const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.detune.value = det; vgn.connect(o.detune); o.connect(src); o.start(t); o.stop(t + dur + .1); }
+    for (const det of dets) { const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f; o.detune.value = det; vgn.connect(o.detune); o.connect(src); o.start(t); o.stop(t + dur + .1); }
   }
   // boîte à musique : cloche FM + lame aiguë, légère usure de bande
   musicBox(midi, t, vol = .09, dest = this.music) {
@@ -162,10 +180,10 @@ export class AudioEngine {
     this.burst({ f: 6000, q: 2, dur: .015, vol: vol * .2, t, dest });
   }
   piano(midi, t, vol = .16, dur = 2.5) { // conservé : piano doux pour les moments d'émotion
-    if (!this.ctx || !midi) return; const c = this.ctx, f = NOTE(midi);
+    if (!this.ctx || !midi) return; const PART = this.lite ? [[1, 1], [2, .42], [3, .16]] : [[1, 1], [2, .42], [3, .18], [4, .1], [5.02, .05]]; if (!this.claim(PART.length + 1, t + dur + .1, vol >= .055)) return; const c = this.ctx, f = NOTE(midi);
     const g = c.createGain(); g.connect(this.music); const vg = c.createGain(); vg.gain.value = .9; g.connect(vg); vg.connect(this.verb);
     g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(vol, t + .006); g.gain.exponentialRampToValueAtTime(vol * .35, t + .3); g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
-    [[1, 1], [2, .42], [3, .18], [4, .1], [5.02, .05]].forEach(([m, a], i) => { const o = c.createOscillator(), og = c.createGain(); o.frequency.value = f * m * (1 + .0007 * i); og.gain.setValueAtTime(a, t); og.gain.exponentialRampToValueAtTime(a * .04 + 1e-4, t + dur / (i + 1)); o.connect(og); og.connect(g); o.start(t); o.stop(t + dur + .1); });
+    PART.forEach(([m, a], i) => { const o = c.createOscillator(), og = c.createGain(); o.frequency.value = f * m * (1 + .0007 * i); og.gain.setValueAtTime(a, t); og.gain.exponentialRampToValueAtTime(a * .04 + 1e-4, t + dur / (i + 1)); o.connect(og); og.connect(g); o.start(t); o.stop(t + dur + .1); });
   }
   cello(midi, t, dur, vol = .05) {
     const c = this.ctx, f = NOTE(midi), fl = c.createBiquadFilter(), g = c.createGain(); fl.type = 'lowpass'; fl.frequency.setValueAtTime(1400, t); fl.frequency.exponentialRampToValueAtTime(500, t + dur); fl.Q.value = 1.5;
@@ -185,7 +203,7 @@ export class AudioEngine {
   brass(midi, t, dur, vol = .05) {
     const c = this.ctx, f = NOTE(midi), fl = c.createBiquadFilter(), g = c.createGain(); fl.type = 'lowpass'; fl.frequency.setValueAtTime(200, t); fl.frequency.exponentialRampToValueAtTime(1600, t + .08); fl.frequency.exponentialRampToValueAtTime(350, t + dur);
     fl.connect(g); g.connect(this.music); const vg = c.createGain(); vg.gain.value = .7; g.connect(vg); vg.connect(this.verb); this.env(g, t, .03, vol, dur);
-    for (const [m, det] of [[1, -5], [1, 5], [.5, 0], [1.5, 3]]) { const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f * m; o.detune.value = det; o.connect(fl); o.start(t); o.stop(t + dur + .1); }
+    for (const [m, det] of (this.lite ? [[1, -5], [1, 5], [.5, 0]] : [[1, -5], [1, 5], [.5, 0], [1.5, 3]])) { const o = c.createOscillator(); o.type = 'sawtooth'; o.frequency.value = f * m; o.detune.value = det; o.connect(fl); o.start(t); o.stop(t + dur + .1); }
   }
   // ---------------------------------------------------------------- impacts physiques (k : force 0..1)
   impact(surface, k = .5, x) {
@@ -297,10 +315,10 @@ export class AudioEngine {
     const c = this.ctx, w = this.wd; this.budget = Math.min(40, this.budget + dt * 60); this.impBudget = Math.min(8, this.impBudget + dt * 10);
     if (document.hidden || this.paused) { w.wall = performance.now(); w.last = c.currentTime; w.stall = 0; return; }
     if (c.state === 'closed') return this.rebuild();
-    if (c.state !== 'running') { w.check += dt; if (w.check > .5) { w.check = 0; this.wake(); } w.stall += dt; if (w.stall > 4) this.rebuild(); return; }
+    if (c.state !== 'running') { w.check += dt; if (w.check > .5) { w.check = 0; this.wake(); } w.stall += dt; if (w.stall > 6) this.rebuild(); return; }
     const now = performance.now(), adv = c.currentTime - w.last, wall = (now - w.wall) / 1000;
     if (wall > .25) { if (adv < wall * .2) w.stall += wall; else w.stall = 0; w.last = c.currentTime; w.wall = now; }
-    if (w.stall > 2) return this.rebuild();
+    if (w.stall > 5) return this.rebuild();
     w.check += dt; if (w.check > .5) { w.check = 0; this.probe.getFloatTimeDomainData(this.probeBuf); let bad = false; for (let i = 0; i < this.probeBuf.length; i += 8) if (!isFinite(this.probeBuf[i])) { bad = true; break; } if (bad) this.rebuild(); }
   }
   rebuild() {
@@ -311,6 +329,7 @@ export class AudioEngine {
   }
   update0(dt, { danger = 0, chase = false, exert = 0 } = {}) {
     const t = this.now(), L = this.layers;
+    for (let n = dt > .03 ? 1 : 2; n > 0 && this.queue.length; n--) { try { this.queue.shift()(); } catch (e) { console.warn('audio file', e); } }
     this.intensity += ((chase ? 1 : danger) - this.intensity) * Math.min(1, dt * 1.2);
     this.chase += ((chase ? 1 : 0) - this.chase) * Math.min(1, dt * (chase ? 3 : .6));
     const silent = this.state === 'silence';
@@ -319,8 +338,8 @@ export class AudioEngine {
     // --- poursuite : 136 bpm, taïkos, ostinato de violoncelle, cuivres, frappes métalliques
     if (chase) {
       const spb = 60 / 136, half = spb / 2;
-      if (this.nextBeat < t - .1) this.nextBeat = t + .05;
-      while (this.nextBeat < t + .15) {
+      if (this.nextBeat < t - .25) this.nextBeat = t + .08;
+      for (let nb = 0; nb < 2 && this.nextBeat < t + (this.lite ? .5 : .3); nb++) {
         const bt = this.nextBeat, i = this.beatIdx++ % 16; // croches
         if ([0, 3, 6, 8, 11, 14].includes(i)) this.taiko(bt, i === 0 ? .5 : .32, i === 8 ? .8 : 1);
         if (i % 2 === 1) this.burst({ f: 7000, q: 1, dur: .03, vol: .025, t: bt, dest: this.music });
@@ -344,15 +363,16 @@ export class AudioEngine {
     const TR = [0, -2, 3, -5, 2, 0][this.chapter] || 0; // chaque chapitre a sa tonalité
     if (this.state === 'calm' && this.chase < .2 && t > this.nextChord) {
       const [b0, c0] = PROG[this.chordIdx++ % PROG.length], dur = 9, bass = b0 + TR, ch = c0.map(n => n + TR);
-      this.strings(bass, t, dur, .05, .7);
-      ch.forEach((n, i) => this.strings(n, t + i * .25, dur, .022, .9));
-      if (this.chapter !== 1 && Math.random() < .55) this.choir(ch[2] + 12, t + 2, dur - 2, .024, this.chapter === 4 ? 'a' : 'u');
+      const Q = f => this.queue.push(f), vo = this.lite ? .6 : .85;
+      Q(() => this.strings(bass, t, dur, .05, .7));
+      ch.forEach((n, i) => Q(() => this.strings(n, t + i * .25, dur, .022, .9)));
+      if (this.chapter !== 1 && Math.random() < .55) Q(() => this.choir(ch[2] + 12, t + 2, dur - 2, .024, this.chapter === 4 ? 'a' : 'u'));
       // piano mélancolique : arpège lent sur l'accord, parfois une note de la comptine en haut
       const pat = [[0, 0], [1, .8], [2, 1.6], [1, 2.6], [0, 3.4], [2, 4.4], [3, 5.6], [1, 6.6]];
       const notes = [ch[0] - 12, ch[1] - 12, ch[2] - 12, ch[0]];
-      for (const [k, dt] of pat) if (Math.random() < .85) this.piano(notes[k] + (Math.random() < .12 ? 12 : 0), t + dt + Math.random() * .06, .055 + Math.random() * .02, 3.2);
-      if (Math.random() < .45) { const m = LULLABY[Math.floor(Math.random() * 21)][0]; if (m) this.piano(m + TR, t + 4.4, .05, 4); }
-      this.piano(bass, t, .06, 6);
+      for (const [k, dt] of pat) if (Math.random() < vo) { const m = notes[k] + (Math.random() < .12 ? 12 : 0), tt = t + dt + Math.random() * .06, v = .055 + Math.random() * .02; Q(() => this.piano(m, tt, v, 3.2)); }
+      if (Math.random() < .45) { const m = LULLABY[Math.floor(Math.random() * 21)][0]; if (m) Q(() => this.piano(m + TR, t + 4.4, .05, 4)); }
+      Q(() => this.piano(bass, t, .06, 6));
       this.nextChord = t + dur - .5 + Math.random() * 1.5;
     }
     // zone dangereuse (« silence ») : la musique ne se tait plus, elle se raréfie et devient dissonante
